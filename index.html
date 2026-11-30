@@ -3196,8 +3196,9 @@ body{overflow-y:visible}
                 <div><label>Cargo</label><input id="cargo" placeholder="Cargo"></div>
                 <div><label>Fecha ingreso</label><input id="fecha_ingreso" type="date" onchange="applyContractRules();setPayrollPreviredFields(false);updatePayrollUX()"></div>
                 <div><label>Sueldo base mensual pactado ($)</label><input id="liq_edit_monthly_salary" type="number" min="0" step="1" placeholder="Ej.: 553553"><div class="helper">Editar solo si el sueldo guardado en la ficha no coincide con el contrato. Guardar como ficha actual para aplicar la corrección; el proporcional se calculará automáticamente.</div></div>
-                <div><label>Período desde</label><input id="periodo_desde" type="date"></div>
-                <div><label>Período hasta</label><input id="periodo_hasta" type="date"></div>
+                <div><label>Período desde</label><input id="periodo_desde" type="date" onchange="payrollPeriodChangedV98()"></div>
+                <div><label>Período hasta</label><input id="periodo_hasta" type="date" onchange="payrollPeriodChangedV98()"></div>
+                <div class="full"><input type="hidden" id="liq_period_override_v98" value=""><div class="helper" id="liq_period_note_v98" aria-live="polite"></div><button type="button" class="btn" id="liq_full_month_v98" onclick="payrollConfirmFullMonthV98()">Usar período mensual completo (si el contrato sigue vigente)</button></div>
               </div>
               <div class="payroll-subtitle">Datos LRE</div>
               <div class="grid">
@@ -6261,13 +6262,59 @@ function syncPayrollPaymentMethodUI(){
 
 // V71: días del período efectivo de liquidación; 30 días sigue siendo divisor del sueldo mensual.
 /* V75 · Origen único del sueldo: ficha del trabajador. El sueldo de liquidación no es sueldo proporcional. */
+// V98: fecha vigente única para ficha, período, asistencia y vista previa.
 function payrollContractV74(){
  const key=typeof getSelectedPayrollWorkerKey==='function'?getSelectedPayrollWorkerKey():'';
  const w=key&&typeof workers==='function'?workers()[key]:null;
+ const c=w?.contract_control_v27||{};
+ const date=x=>/^\d{4}-\d{2}-\d{2}$/.test(String(x||'').slice(0,10))?String(x).slice(0,10):'';
  const monthly=Number(w?.sueldo_base||0);
- const ini=String(w?.contract_control_v27?.inicio||w?.fecha_ingreso||'').slice(0,10);
- const end=String(w?.contract_control_v27?.termino_inicial||w?.fecha_termino||'').slice(0,10);
- return {key,w,monthly,ini,end};
+ const ini=date(c.inicio||w?.fecha_ingreso||val('fecha_ingreso'));
+ const mi=MONTH_INDEX[String(val('mes_liquidacion')||'').toUpperCase()], y=Number(val('anio_liquidacion'));
+ const cutoff=mi!==undefined&&y?`${y}-${String(mi+1).padStart(2,'0')}-${String(new Date(y,mi+1,0).getDate()).padStart(2,'0')}`:'9999-12-31';
+ const type=String(c.tipo||w?.tipo_contrato||val('tipo_contrato')||'');
+ const renew=(Array.isArray(c.renovaciones)?c.renovaciones:[]).filter(r=>r&&(r.termino||r.nueva_fecha_termino||r.fecha_termino||r.conversion_indefinido)&&(!date(r.vigencia||r.firma)||date(r.vigencia||r.firma)<=cutoff)).sort((a,b)=>String(a.vigencia||a.firma||'').localeCompare(String(b.vigencia||b.firma||'')));
+ const lastRenew=renew.at(-1);
+ let end=date(w?.fecha_termino)||date(c.termino_inicial);
+ // No recuperar un vencimiento antiguo para contratos indefinidos.
+ if(/indef/i.test(type)||lastRenew?.conversion_indefinido)end='';
+ else if(lastRenew){const renewalEnd=date(lastRenew.termino||lastRenew.nueva_fecha_termino||lastRenew.fecha_termino);if(renewalEnd&&(!end||end===date(c.termino_inicial)||renewalEnd>end))end=renewalEnd;}
+ const docs=(Array.isArray(w?.expediente_v91?.contratos_anexos)?w.expediente_v91.contratos_anexos:[]).filter(r=>r&&['plazo','renovacion','indefinido','anexo_indefinido'].includes(r.tipo)&&date(r.inicio)&&r.inicio<=cutoff&&(!ini||r.inicio>=ini)).sort((a,b)=>String(a.inicio).localeCompare(String(b.inicio))||String(a.registrado||'').localeCompare(String(b.registrado||'')));
+ const doc=docs.at(-1);
+ if(doc&&(!lastRenew||doc.inicio>=String(lastRenew.vigencia||lastRenew.firma||''))){
+  if(['indefinido','anexo_indefinido'].includes(doc.tipo))end='';
+  else if(date(doc.termino))end=date(doc.termino);
+ }
+ const active=!!w&&/^activo$/i.test(String(w.estado||'Activo').trim());
+ const closed=date(w?.fecha_finiquito);
+ if(!active&&closed)end=end?[end,closed].sort()[0]:closed;
+ return {key,w,monthly,ini,end,active,closed};
+}
+function payrollMonthBoundsV98(){
+ const mi=MONTH_INDEX[String(val('mes_liquidacion')||'').toUpperCase()],y=Number(val('anio_liquidacion'));
+ if(mi===undefined||!y)return null;
+ const prefix=`${y}-${String(mi+1).padStart(2,'0')}-`;
+ return {first:prefix+'01',last:prefix+String(new Date(y,mi+1,0).getDate()).padStart(2,'0')};
+}
+function payrollOverrideTokenV98(info){return [info.key,val('mes_liquidacion'),val('anio_liquidacion'),info.end].join('|');}
+function payrollEffectiveEndV98(info){
+ return info.active&&!info.closed&&info.key&&val('liq_period_override_v98')===payrollOverrideTokenV98(info)?'':info.end;
+}
+function payrollPeriodBoundsV71(){
+ const month=payrollMonthBoundsV98();if(!month)return {days:30,a:'',b:''};
+ const {first,last}=month,info=payrollContractV74(),end=payrollEffectiveEndV98(info);
+ const a=[val('periodo_desde')||first,first,info.ini].filter(Boolean).sort().at(-1);
+ const b=[val('periodo_hasta')||last,last,end].filter(Boolean).sort()[0];
+ const days=a>b?0:a===first&&b===last?30:Math.max(0,Math.min(30,Math.round((Date.parse(b+'T12:00:00Z')-Date.parse(a+'T12:00:00Z'))/86400000)+1));
+ return {days,a,b};
+}
+function payrollPeriodDaysV71(){return payrollPeriodBoundsV71().days;}
+function payrollPeriodNoticeV98(){
+ const note=byId('liq_period_note_v98');if(!note)return;
+ const info=payrollContractV74(),bounds=payrollPeriodBoundsV71(),month=payrollMonthBoundsV98();
+ const override=info.end&&!payrollEffectiveEndV98(info);
+ note.textContent=`Período efectivo: ${bounds.a||'—'} a ${bounds.b||'—'} · ${bounds.days} días antes de faltas.`+(override?' Vigencia confirmada manualmente para esta liquidación; regulariza la ficha.':info.end?` Vencimiento registrado: ${info.end}.`:'')+(info.end&&month&&info.end<month.last&&!override?' Si existe una renovación, actualiza la ficha o confirma la vigencia real del mes.':'');
+ const btn=byId('liq_full_month_v98');if(btn)btn.disabled=!info.active||!!info.closed||!month;
 }
 function syncPayrollContractV74(autofillPeriod=false){
  const info=payrollContractV74();
@@ -6277,50 +6324,45 @@ function syncPayrollContractV74(autofillPeriod=false){
    else {salary.readOnly=false;salary.title='Registrar el sueldo mensual contractual completo, no el monto proporcional';}
  }
  if(help)help.textContent=info.monthly>0?`Sueldo contractual ${clp(info.monthly)} cargado desde la ficha. No ingresar media remuneración: el sistema calcula los días del período.`:'Sin sueldo en ficha: ingresar el monto mensual pactado completo y verificar la ficha antes de guardar.';
- if(!autofillPeriod)return;
- const mi=MONTH_INDEX[String(val('mes_liquidacion')||'').toUpperCase()];
- const y=Number(val('anio_liquidacion'));
- if(mi===undefined||!y)return;
- const first=`${y}-${String(mi+1).padStart(2,'0')}-01`;
- const last=`${y}-${String(mi+1).padStart(2,'0')}-${String(new Date(y,mi+1,0).getDate()).padStart(2,'0')}`;
- const start=[first,info.ini].filter(Boolean).sort().at(-1);
- const end=[last,info.end].filter(Boolean).sort()[0];
- if(byId('periodo_desde'))byId('periodo_desde').value=start<=end?start:first;
- if(byId('periodo_hasta'))byId('periodo_hasta').value=start<=end?end:last;
+ if(autofillPeriod){
+  if(byId('liq_period_override_v98'))byId('liq_period_override_v98').value='';
+  const month=payrollMonthBoundsV98();
+  if(month){const {first,last}=month;
+   const start=[first,info.ini].filter(Boolean).sort().at(-1);
+   const end=[last,info.end].filter(Boolean).sort()[0];
+   if(byId('periodo_desde'))byId('periodo_desde').value=start<=end?start:first;
+   if(byId('periodo_hasta'))byId('periodo_hasta').value=start<=end?end:last;
+  }
+ }
+ payrollPeriodNoticeV98();
 }
-function payrollPeriodDaysV71(){
-  const y=Number(val('anio_liquidacion')), mi=MONTH_INDEX[String(val('mes_liquidacion')||'').toUpperCase()];
-  if(!y || mi===undefined)return 30;
-  const first=`${y}-${String(mi+1).padStart(2,'0')}-01`;
-  const last=`${y}-${String(mi+1).padStart(2,'0')}-${String(new Date(y,mi+1,0).getDate()).padStart(2,'0')}`;
-  let a=val('periodo_desde')||first,b=val('periodo_hasta')||last;
-  const wk=typeof getSelectedPayrollWorkerKey==='function'?getSelectedPayrollWorkerKey():'';
-  const w=wk&&typeof workers==='function'?workers()[wk]:null;
-  const begin=w?.contract_control_v27?.inicio||w?.fecha_ingreso||val('fecha_ingreso');
-  const end=w?.fecha_termino||w?.contract_control_v27?.termino_inicial||'';
-  a=[a,first,begin].filter(Boolean).sort().at(-1);
-  b=[b,last,end].filter(Boolean).sort()[0];
-  if(a>b)return 0;
-  if(a===first && b===last)return 30;
-  const days=Math.floor((Date.parse(b+'T12:00:00Z')-Date.parse(a+'T12:00:00Z'))/86400000)+1;
-  return Math.max(0,Math.min(30,days));
+function payrollReapplyPeriodV98(){
+ payrollPeriodNoticeV98();
+ if(getSelectedPayrollWorkerKey()&&typeof applyAttendanceToPayroll==='function')applyAttendanceToPayroll();
+ else generateLiquidacion(false);
 }
-function payrollPeriodBoundsV71(){
- const days=payrollPeriodDaysV71();return {days};
+function payrollConfirmFullMonthV98(){
+ const info=payrollContractV74(),month=payrollMonthBoundsV98();if(!info.active||info.closed||!month)return;
+ if(info.ini&&info.ini>month.last){alert('La fecha de ingreso es posterior al mes seleccionado. Revisa la ficha.');return;}
+ if(info.end&&info.end<month.last){
+  if(!confirm(`La ficha indica término el ${info.end}. Confirma únicamente si el contrato realmente estuvo vigente hasta ${month.last}. Esta excepción no modifica la ficha contractual.`))return;
+  byId('liq_period_override_v98').value=payrollOverrideTokenV98(info);
+ }
+ byId('periodo_desde').value=[month.first,info.ini].filter(Boolean).sort().at(-1);
+ byId('periodo_hasta').value=month.last;
+ payrollReapplyPeriodV98();
+}
+function payrollPeriodChangedV98(){
+ const info=payrollContractV74(),requested=val('periodo_hasta'),month=payrollMonthBoundsV98();
+ if(info.active&&!info.closed&&info.end&&requested>info.end&&payrollEffectiveEndV98(info)&&month&&requested<=month.last){
+  if(confirm(`La ficha indica término el ${info.end}. ¿Confirmas que el contrato realmente estuvo vigente hasta ${requested}? La excepción solo afecta esta liquidación.`))byId('liq_period_override_v98').value=payrollOverrideTokenV98(info);
+ }
+ payrollReapplyPeriodV98();
 }
 function boundedAttendanceV71(records){
- const y=Number(val('anio_liquidacion')),mi=MONTH_INDEX[String(val('mes_liquidacion')||'').toUpperCase()];
- if(!y||mi===undefined)return records;
- const first=`${y}-${String(mi+1).padStart(2,'0')}-01`;
- const last=`${y}-${String(mi+1).padStart(2,'0')}-${String(new Date(y,mi+1,0).getDate()).padStart(2,'0')}`;
- const wk=typeof getSelectedPayrollWorkerKey==='function'?getSelectedPayrollWorkerKey():'';
- const w=wk&&typeof workers==='function'?workers()[wk]:null;
- const begin=w?.contract_control_v27?.inicio||w?.fecha_ingreso||val('fecha_ingreso');
- const end=w?.fecha_termino||w?.contract_control_v27?.termino_inicial||'';
- const a=[val('periodo_desde'),first,begin].filter(Boolean).sort().at(-1);
- const b=[val('periodo_hasta'),last,end].filter(Boolean).sort()[0];
- const today=new Date().toLocaleDateString('en-CA');
- return records.filter(r=>r.fecha>=a && r.fecha<=b && r.fecha<=today);
+ const {a,b}=payrollPeriodBoundsV71();if(!a||!b)return records;
+ const now=new Date(),today=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+ return records.filter(r=>r.fecha>=a&&r.fecha<=b&&r.fecha<=today);
 }
 function calculate(){
 setPayrollPreviredFields(false);
@@ -6431,7 +6473,7 @@ const liq=totalHab-totalDesc;
 
 return attachPreviredPDFToLiquidacionData({
   id:Date.now(),folio:val('folio')||'',fecha_emision:val('fecha_emision'),nombre:val('nombre'),rut:val('rut'),cargo:val('cargo'),tipo_contrato:val('tipo_contrato'),fecha_ingreso:val('fecha_ingreso'),
-  mes:val('mes_liquidacion'),anio:val('anio_liquidacion'),periodo_desde:val('periodo_desde'),periodo_hasta:val('periodo_hasta'),region_code:val('region_code'),comuna_code:val('comuna_code'),jornada_code:val('jornada_code'),caja_comp:val('caja_comp'),
+  mes:val('mes_liquidacion'),anio:val('anio_liquidacion'),periodo_desde:payrollPeriodBoundsV71().a||val('periodo_desde'),periodo_hasta:payrollPeriodBoundsV71().b||val('periodo_hasta'),region_code:val('region_code'),comuna_code:val('comuna_code'),jornada_code:val('jornada_code'),caja_comp:val('caja_comp'),
   afp_code:val('afp_select'),afp_name:AFP_LABELS[val('afp_select')]||val('afp_select'),afp_pct:num('afp_pct'),salud_name:val('salud_select'),salud_valor:num('salud_valor'),salud_modalidad:val('salud_modalidad'),afc_pct:afcStatus.workerRate,afc_empleador_pct:afcStatus.employerRate,afc_11_anios:afcStatus.aplica11?'Sí':'No',afc_fecha_11_anios:afcStatus.fecha11,afc_regla:afcStatus.detalle,
   base_pactado:base,base_pagado:basePagado,valor_dia_descuento:valorDia,descuento_faltas:descFaltas,descuento_faltas_dias:descFaltasDias,descuento_faltas_horas:descFaltasHoras,descuento_licencia:descLicencia,licencia_dias:licenciaDias,descuento_atrasos:descAtrasos,
   dias_base_mes:diasMes,dias_periodo_liquidacion:diasPeriodo,dias_trabajados_efectivos:diasTrabajadosEfectivos,dias_remunerados:diasRemunerados,dias_falta:diasFalta,dias_falta_completos:diasFaltaCompletos,horas_falta:horasFalta,horas_falta_parcial:horasFaltaParcial,horas_semana:horasSemana,valor_hora_descuento:valorHora,atraso_horas:atrasoH,
@@ -6628,7 +6670,17 @@ function formatMinutesAsTime(totalMinutes){
   return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');
 }
 function summarizeAttendanceForPayroll(workerKey,monthName,year,entryRef='09:00',tolerance=15){
-  const records=boundedAttendanceV71(attendanceForPayrollMonth(workerKey,monthName,year));
+  // Un día de asistencia por trabajador y fecha: coincide con getAttendanceDraft/upsertAttendanceRecord.
+  // No modificar ni borrar registros originales. Los descansos no son faltas.
+  const rawRecords=boundedAttendanceV71(attendanceForPayrollMonth(workerKey,monthName,year));
+  const byDate=new Map(), duplicateDates=new Set();
+  for(const r of rawRecords){
+    if(isWeekendDateStr(r.fecha))continue;
+    if(byDate.has(r.fecha)){duplicateDates.add(r.fecha);continue;}
+    byDate.set(r.fecha,r);
+  }
+  const records=[...byDate.values()];
+  const fullAbsenceDates=[];
   const ref=minutesFromHHMM(entryRef);
   let faltas=0, faltasEq=0, faltasHoras=0, faltasCompletas=0, faltasParcialesHoras=0, atrasosMin=0, permisos=0, permisosSinGoce=0, licencias=0, feriados=0, libres=0, libresSinGoce=0, vacaciones=0, asistencias=0;
   records.forEach(r=>{
@@ -6650,7 +6702,7 @@ function summarizeAttendanceForPayroll(workerKey,monthName,year,entryRef='09:00'
         faltasHoras+=h;
         faltasEq+=eq;
         const tipoAus=r.ausencia_tipo||'completa';
-        if(tipoAus==='completa')faltasCompletas++;
+        if(tipoAus==='completa'){faltasCompletas++;fullAbsenceDates.push(r.fecha);}
         else faltasParcialesHoras+=h;
       }
       return;
@@ -6692,7 +6744,7 @@ function summarizeAttendanceForPayroll(workerKey,monthName,year,entryRef='09:00'
       }
     }
   });
-  return {records,faltas,faltasEq,faltasHoras,faltasCompletas,faltasParcialesHoras,atrasosMin,permisos,permisosSinGoce,licencias,feriados,libres,libresSinGoce,vacaciones,asistencias};
+  return {records,duplicateDates:[...duplicateDates],fullAbsenceDates,faltas,faltasEq,faltasHoras,faltasCompletas,faltasParcialesHoras,atrasosMin,permisos,permisosSinGoce,licencias,feriados,libres,libresSinGoce,vacaciones,asistencias};
 }
 function applyAttendanceToPayroll(){
   const workerKey=getSelectedPayrollWorkerKey();
@@ -6723,10 +6775,12 @@ function applyAttendanceToPayroll(){
   if(byId('liq_dias_trabajados_efectivos'))byId('liq_dias_trabajados_efectivos').value=String(s.asistencias);
   if(byId('liq_dias_remunerados'))byId('liq_dias_remunerados').value=String(diasRemunerados);
   const resumen=[
-    `Período aplicado: ${val('periodo_desde')} a ${val('periodo_hasta')} (${diasBase} días de base proporcional)`,
-    `Registros encontrados: ${s.records.length}`,
+    `Período aplicado: ${payrollPeriodBoundsV71().a} a ${payrollPeriodBoundsV71().b} (${diasBase} días de base proporcional)`,
+    `Fechas laborables únicas encontradas: ${s.records.length}`,
+    `Fechas de inasistencia completa: ${s.fullAbsenceDates.join(', ') || 'Ninguna'}`,
+    ...(s.duplicateDates.length?[`REVISAR: registros repetidos en ${s.duplicateDates.join(', ')}. Se contabilizó una sola vez cada fecha, utilizando el primer registro (el que carga el formulario de asistencia). Verifica que ese registro sea correcto.`]:[]),
     `Días trabajados efectivos: ${s.asistencias}`,
-    `Días remunerados sueldo base: ${Number(diasRemunerados.toFixed(2))} (equivalencias de jornada parcial sin goce incluidas)`,
+    `Días remunerados sueldo base: ${diasBase} - ${diasFaltaEq} faltas equivalentes - ${diasLicencia} licencias = ${Number(diasRemunerados.toFixed(2))} (incluye descansos dentro del contrato)`, 
     `Inasistencias/Faltas sin goce: ${s.faltas} registro(s) · ${diasFaltaCompletos} día(s) completo(s) · ${horasFaltaParcial} h parcial(es) · ${diasFaltaEq} día(s) equivalente(s). El monto parcial se calcula por valor hora, no por sueldo/30.`,
     `Atrasos descontables: ${atrasoHrs} hora(s) y ${atrasoMin} minuto(s)`,
     `Vacaciones: ${s.vacaciones||0}`,
@@ -6736,7 +6790,7 @@ function applyAttendanceToPayroll(){
     `Feriados: ${s.feriados}`,
     `Días libres con goce/compensatorios: ${s.libres}`,
     `Días libres sin goce (descontables): ${s.libresSinGoce||0}`,
-    `Las jornadas parciales con goce no generan descuentos; las sin goce descuentan horas realmente no trabajadas aun si se justificaron. Vacaciones y permisos con goce no descuentan. Criterio atraso: hasta ${formatMinutesAsTime(minutesFromHHMM(entradaRef)+Number(tolerancia||0))} inclusive no se registra atraso. Si la llegada supera ese límite, se contabilizan todos los minutos desde ${entradaRef}. Sábados y domingos no se consideran. Días completos se descuentan por sueldo/30; medios días u horas específicas se descuentan por valor hora.`
+    `Las jornadas parciales con goce no generan descuentos; las sin goce descuentan horas realmente no trabajadas aun si se justificaron. Vacaciones y permisos con goce no descuentan. Criterio atraso: hasta ${formatMinutesAsTime(minutesFromHHMM(entradaRef)+Number(tolerancia||0))} inclusive no se registra atraso. Si la llegada supera ese límite, se contabilizan todos los minutos desde ${entradaRef}. Sábados y domingos no se consideran inasistencias y se mantienen remunerados si están dentro del contrato. Días completos se descuentan por sueldo/30; medios días u horas específicas se descuentan por valor hora.`
   ].join('\n');
   if(byId('liq_asistencia_resumen'))byId('liq_asistencia_resumen').value=resumen;
   if(typeof renderPayrollAttendanceAuditV72==='function')renderPayrollAttendanceAuditV72();
@@ -6801,7 +6855,7 @@ function renderLiquidacion(d){
   const detalleDias = quantityText(paidDays,'días');
   const baseDetails=[
     `<tr><td>Sueldo base pagado <span class="mini-muted">(${detalleDias})</span></td><td class="right">${clp(d.base_pagado)}</td></tr>`,
-    showMoney(d.descuento_faltas_dias)?`<tr class="liq-inline-info"><td>Inasistencias descontadas (${quantityText(d.dias_falta_completos,'días')})</td><td class="right">${moneyMinus(d.descuento_faltas_dias)}</td></tr>`:'',
+    showMoney(d.descuento_faltas_dias)?`<tr class="liq-inline-info"><td>Inasistencias ya descontadas (${quantityText(d.dias_falta_completos,'días')})</td><td class="right">${moneyMinus(d.descuento_faltas_dias)}</td></tr>`:'',
     showMoney(d.descuento_faltas_horas)?`<tr class="liq-inline-info"><td>Ausencias parciales descontadas (${quantityText(d.horas_falta_parcial,'horas')})</td><td class="right">${moneyMinus(d.descuento_faltas_horas)}</td></tr>`:'',
     showMoney(d.descuento_faltas)&&!showMoney(d.descuento_faltas_dias)&&!showMoney(d.descuento_faltas_horas)?`<tr class="liq-inline-info"><td>Inasistencias descontadas (${quantityText(d.dias_falta,'días equivalentes')})</td><td class="right">${moneyMinus(d.descuento_faltas)}</td></tr>`:'',
     showMoney(d.descuento_licencia)?`<tr class="liq-inline-info"><td>Licencia médica (${quantityText(d.licencia_dias,'días')})</td><td class="right">${moneyMinus(d.descuento_licencia)}</td></tr>`:'',
@@ -9537,7 +9591,7 @@ updateHorasTrabajadas=function(){
 };
 
 function payrollOvertimeRecords(workerKey,monthName,year){
-  return attendanceForPayrollMonth(workerKey,monthName,year)
+  return boundedAttendanceV71(attendanceForPayrollMonth(workerKey,monthName,year))
     .filter(r=>recordExtraMinutes(r)>0)
     .sort((a,b)=>String(a.fecha||'').localeCompare(String(b.fecha||'')));
 }
